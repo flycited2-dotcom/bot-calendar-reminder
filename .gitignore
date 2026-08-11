@@ -1,6 +1,12 @@
 .claude/
+config.py
 credentials.json
+credentials_*.json
 token.json
+token_*.json
+service_account.json
+*.pkl
+tmp/
 *.pyc
 __pycache__/
 venv/
