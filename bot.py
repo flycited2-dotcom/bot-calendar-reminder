@@ -3,6 +3,7 @@
 # ==============================================
 
 import logging
+import asyncio
 import os
 import re
 import tempfile
@@ -52,6 +53,9 @@ logging.basicConfig(
     ],
 )
 logger = logging.getLogger(__name__)
+# HTTP-клиент PTB включает в URL токен бота. Не пишем такие запросы в bot.log.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 # Состояния диалога
 WAIT_TITLE, WAIT_DATETIME, WAIT_COMMENT, WAIT_ATTACHMENTS = range(4)
@@ -237,18 +241,34 @@ def parse_datetime_from_text(text: str) -> datetime | None:
 # WHISPER — транскрипция голосовых
 # ==============================================
 
+def _recognize_wav(wav_path: str) -> str:
+    """Синхронная часть распознавания; вызывается вне event loop."""
+    recognizer = sr.Recognizer()
+    with sr.AudioFile(wav_path) as source:
+        audio = recognizer.record(source)
+    return recognizer.recognize_google(audio, language="ru-RU")
+
+
 async def transcribe_voice(file_path: str) -> str:
-    """Конвертирует OGG в WAV и распознаёт речь через Google Speech Recognition (бесплатно)."""
+    """Конвертирует OGG в WAV и распознаёт речь, не блокируя Telegram-бота."""
     wav_path = file_path.replace(".ogg", ".wav")
     try:
-        subprocess.run(
+        await asyncio.to_thread(
+            subprocess.run,
             ["ffmpeg", "-y", "-i", file_path, "-ar", "16000", "-ac", "1", wav_path],
-            check=True, capture_output=True,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
         )
-        recognizer = sr.Recognizer()
-        with sr.AudioFile(wav_path) as source:
-            audio = recognizer.record(source)
-        return recognizer.recognize_google(audio, language="ru-RU")
+        return await asyncio.to_thread(_recognize_wav, wav_path)
+    except FileNotFoundError as exc:
+        raise RuntimeError("На сервере не установлен ffmpeg.") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Конвертация голосового заняла слишком много времени.") from exc
+    except subprocess.CalledProcessError as exc:
+        logger.error("ffmpeg не обработал голосовое: %s", exc.stderr.strip())
+        raise RuntimeError("Не удалось обработать формат голосового сообщения.") from exc
     finally:
         if os.path.exists(wav_path):
             os.unlink(wav_path)
@@ -749,10 +769,10 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     msg = await update.message.reply_text("🎤 Распознаю голосовое...")
 
+    file_path = None
     try:
         file_path = await download_telegram_file(update.message.voice.file_id, context, suffix=".ogg")
         text = await transcribe_voice(file_path)
-        os.unlink(file_path)
 
         dt = parse_datetime_from_text(text)
         reminder_min = parse_reminder_from_text(text)
@@ -785,9 +805,26 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             context.user_data["awaiting_voice_datetime"] = True
 
-    except Exception as e:
-        logger.error(f"Ошибка голосового: {e}")
-        await msg.edit_text(f"❌ Ошибка распознавания:\n{e}", reply_markup=MAIN_MENU)
+    except sr.UnknownValueError:
+        await msg.edit_text(
+            "❌ Не удалось разобрать речь. Попробуй записать голосовое ещё раз, без шума.",
+            reply_markup=MAIN_MENU,
+        )
+    except sr.RequestError:
+        logger.exception("Сервис распознавания речи недоступен")
+        await msg.edit_text(
+            "❌ Сервис распознавания сейчас недоступен. Попробуй ещё раз чуть позже.",
+            reply_markup=MAIN_MENU,
+        )
+    except Exception:
+        logger.exception("Ошибка обработки голосового")
+        await msg.edit_text(
+            "❌ Не удалось обработать голосовое. Попробуй ещё раз.",
+            reply_markup=MAIN_MENU,
+        )
+    finally:
+        if file_path and os.path.exists(file_path):
+            os.unlink(file_path)
 
 
 async def voice_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -996,8 +1033,14 @@ async def _post_init(application):
         logger.warning(f"Не удалось отправить стартовое меню: {e}")
 
 
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    """Логирует необработанные ошибки без вывода секретов пользователю."""
+    logger.error("Необработанная ошибка при обработке обновления Telegram", exc_info=context.error)
+
+
 def main():
     app = Application.builder().token(TELEGRAM_TOKEN).post_init(_post_init).build()
+    app.add_error_handler(error_handler)
 
     conv_handler = ConversationHandler(
         entry_points=[
