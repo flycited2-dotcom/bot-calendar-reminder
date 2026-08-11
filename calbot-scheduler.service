@@ -9,8 +9,8 @@ WorkingDirectory=/root/calbot
 ExecStart=/root/calbot/venv/bin/python scheduler.py
 Restart=always
 RestartSec=10
-StandardOutput=append:/root/calbot/scheduler.log
-StandardError=append:/root/calbot/scheduler.log
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
