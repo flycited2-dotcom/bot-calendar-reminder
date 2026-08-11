@@ -40,13 +40,18 @@ _SA_SCOPES = [
 ]
 
 
-def get_google_credentials():
+def _service_account_is_configured() -> bool:
+    return os.path.exists(SERVICE_ACCOUNT_FILE)
+
+
+def get_google_credentials(prefer_service_account: bool = True):
     """
     Приоритет авторизации:
-    1. Service Account (не истекает никогда) — если существует service_account.json
+    1. Service Account (не истекает никогда) — для Calendar и Drive,
+       если существует service_account.json
     2. OAuth токен (истекает через 7 дней в Testing-режиме) — fallback
     """
-    if os.path.exists(SERVICE_ACCOUNT_FILE):
+    if prefer_service_account and _service_account_is_configured():
         return service_account.Credentials.from_service_account_file(
             SERVICE_ACCOUNT_FILE, scopes=_SA_SCOPES
         )
@@ -123,11 +128,24 @@ def get_calendar_service():
 
 
 def get_gmail_service():
-    return build("gmail", "v1", credentials=get_google_credentials())
+    # Личный Gmail не принимает credentials сервисного аккаунта без
+    # доменной делегации Google Workspace, поэтому здесь всегда OAuth.
+    return build("gmail", "v1", credentials=get_google_credentials(prefer_service_account=False))
 
 
 def get_drive_service():
     return build("drive", "v3", credentials=get_google_credentials())
+
+
+def get_calendar_id() -> str:
+    """ID календаря, доступного активному типу учётных данных."""
+    if _service_account_is_configured() and CALENDAR_ID == "primary":
+        if YOUR_EMAIL:
+            # Для сервисного аккаунта primary не существует. Пользовательский
+            # календарь нужно предварительно выдать аккаунту по этому адресу.
+            return YOUR_EMAIL
+        raise RuntimeError("Для Service Account задай CALENDAR_ID доступного календаря.")
+    return CALENDAR_ID
 
 
 # ==============================================
@@ -229,7 +247,7 @@ def create_calendar_event(
         ]
 
     event = service.events().insert(
-        calendarId=CALENDAR_ID,
+        calendarId=get_calendar_id(),
         body=event_body,
         supportsAttachments=True,
     ).execute()
@@ -243,7 +261,7 @@ def get_upcoming_events(minutes_ahead: int = 65) -> list:
     tz = pytz.timezone(TIMEZONE)
     now = datetime.now(tz)
     events_result = service.events().list(
-        calendarId=CALENDAR_ID,
+        calendarId=get_calendar_id(),
         timeMin=now.isoformat(),
         timeMax=(now + timedelta(minutes=minutes_ahead)).isoformat(),
         singleEvents=True,
@@ -259,7 +277,7 @@ def get_events_for_day(target_date: datetime) -> list:
     start = tz.localize(naive)
     end = tz.localize(naive.replace(hour=23, minute=59, second=59))
     events_result = service.events().list(
-        calendarId=CALENDAR_ID,
+        calendarId=get_calendar_id(),
         timeMin=start.isoformat(),
         timeMax=end.isoformat(),
         singleEvents=True,
@@ -270,7 +288,7 @@ def get_events_for_day(target_date: datetime) -> list:
 
 def delete_calendar_event(event_id: str) -> bool:
     try:
-        get_calendar_service().events().delete(calendarId=CALENDAR_ID, eventId=event_id).execute()
+        get_calendar_service().events().delete(calendarId=get_calendar_id(), eventId=event_id).execute()
         return True
     except Exception as e:
         logger.error(f"Ошибка удаления события {event_id}: {e}")
